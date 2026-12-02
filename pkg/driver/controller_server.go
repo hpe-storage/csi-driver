@@ -1681,7 +1681,7 @@ func (driver *Driver) ListSnapshots(ctx context.Context, request *csi.ListSnapsh
 //
 //nolint:dupl,revive
 func (driver *Driver) ControllerExpandVolume(ctx context.Context, request *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
-	log.Trace(">>>>> ControllerExpandVolume: ", request, ": Volume ID: ", request.VolumeId)
+	log.Trace(">>>>> ControllerExpandVolume: Volume ID: ", request.VolumeId)
 	defer log.Trace("<<<<< ControllerExpandVolume")
 
 	if request.GetVolumeId() == "" {
