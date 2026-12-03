@@ -628,8 +628,10 @@ func (driver *Driver) setupDevice(
 		return nil, err
 	}
 	if len(devices) == 0 {
-		log.Errorf("Failed to get the device just created using the volume %+v", volume)
-		return nil, fmt.Errorf("unable to find the device for volume %+v", volume)
+		log.Errorf("Failed to get the device just created for volume %s (serial: %s, protocol: %s, lun: %s)",
+			volumeID, volume.SerialNumber, volume.AccessProtocol, volume.LunID)
+		return nil, fmt.Errorf("unable to find the device for volume %s (serial: %s, protocol: %s, lun: %s)",
+			volumeID, volume.SerialNumber, volume.AccessProtocol, volume.LunID)
 	}
 
 	// Update targetScope in stagingDevice from publishContext.
