@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -389,6 +390,10 @@ func (driver *Driver) isVolumeStaged(
 			log.Infof("Device path %s does not exist on the node", stagingDev.Device.AltFullPathName)
 			return false, nil // Not staged yet as targetPath does not exists
 		}
+		if err := driver.refreshStagedBlockDevice(stagingTargetPath, stagingDev, publishContext); err != nil {
+			return false, status.Error(codes.Internal,
+				fmt.Sprintf("Failed to refresh the staged device info for volume %s, err: %s", volumeID, err.Error()))
+		}
 	}
 
 	// Validate the requested mount details with the staged device details
@@ -411,6 +416,66 @@ func (driver *Driver) isVolumeStaged(
 	}
 
 	return true, nil
+}
+
+// refreshStagedBlockDevice updates the staged device info of an already staged block volume from
+// the live device, which is looked up by serial number. Device names and numbers are reassigned
+// when the node reboots, so the values saved at stage time cannot be trusted afterwards.
+// The staged info is left as is when the live device cannot be found.
+func (driver *Driver) refreshStagedBlockDevice(
+	stagingTargetPath string,
+	stagingDev *StagingDevice,
+	publishContext map[string]string) error {
+
+	staged := stagingDev.Device
+	serialNumber := publishContext[serialNumberKey]
+	if serialNumber == "" {
+		serialNumber = staged.SerialNumber
+	}
+
+	live, err := driver.chapiDriver.GetDevice(&model.Volume{
+		SerialNumber:   serialNumber,
+		AccessProtocol: publishContext[accessProtocolKey],
+	})
+	if err != nil || live == nil {
+		log.Warnf("Unable to find the live device with serial number %s to verify the staged device %s, err: %v",
+			serialNumber, staged.AltFullPathName, err)
+		return nil
+	}
+
+	// Only fields that the live lookup filled in are refreshed, as not every protocol reports all of them
+	before := fmt.Sprintf("path %s, %s, %s:%s", staged.Pathname, staged.AltFullPathName, staged.Major, staged.Minor)
+	changed := false
+	refresh := func(stagedValue *string, liveValue string) {
+		if liveValue != "" && liveValue != *stagedValue {
+			*stagedValue = liveValue
+			changed = true
+		}
+	}
+	refresh(&staged.Pathname, live.Pathname)
+	refresh(&staged.AltFullPathName, live.AltFullPathName)
+	refresh(&staged.MpathName, live.MpathName)
+	refresh(&staged.Major, live.Major)
+	refresh(&staged.Minor, live.Minor)
+	if len(live.Slaves) > 0 && !sameElements(staged.Slaves, live.Slaves) {
+		staged.Slaves = live.Slaves
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+
+	log.Infof("Staged device info for volume %s was stale (%s), refreshed it from the live device (path %s, %s, %s:%s)",
+		stagingDev.VolumeID, before, staged.Pathname, staged.AltFullPathName, staged.Major, staged.Minor)
+	return writeData(stagingTargetPath, deviceInfoFileName, stagingDev)
+}
+
+// sameElements returns true if both lists hold the same strings, in any order
+func sameElements(a []string, b []string) bool {
+	x, y := slices.Clone(a), slices.Clone(b)
+	slices.Sort(x)
+	slices.Sort(y)
+	return slices.Equal(x, y)
 }
 
 // stageVolume performs all the necessary tasks to stage the volume on the node to the staging path
@@ -1017,23 +1082,6 @@ func (driver *Driver) nodePublishVolume(
 		log.Tracef("Publishing the volume for raw block access (create block device), devicePath: %s, targetPath: %v",
 			stagingDev.Device.AltFullPathName, targetPath)
 
-		// Check if target path block device to the mpath device already exists
-		exists, blockDevice, _ := util.IsFileBlockDevice(targetPath)
-		if blockDevice {
-			errMsg := fmt.Sprintf("Target path %s already published as block device to the mpath device %s", targetPath, stagingDev.Device.AltFullPathName)
-			log.Error("Error: ", errMsg)
-			return status.Error(codes.Internal, errMsg)
-		}
-		if exists {
-			// Remove the target path before creating the symlink
-			log.Tracef("Removing the target block device %s before creating block device to the mpath device", targetPath)
-			if err := util.FileDelete(targetPath); err != nil {
-				return status.Error(codes.Internal,
-					fmt.Sprintf("Error removing the target block device %s before creating block device to the mpath device, err: %s",
-						targetPath, err.Error()))
-			}
-		}
-
 		// Note: Bind-mount is not allowed for raw block device as there is no filesystem on it.
 		// Retrieve major/minor from the actual device node (works for NVMe, iSCSI, FC)
 		var devStat unix.Stat_t
@@ -1042,6 +1090,33 @@ func (driver *Driver) nodePublishVolume(
 				targetPath, stagingDev.Device.AltFullPathName, err.Error())
 			log.Error("Error: ", errMsg)
 			return status.Error(codes.Internal, errMsg)
+		}
+
+		// Check if target path block device to the mpath device already exists
+		exists, blockDevice, _ := util.IsFileBlockDevice(targetPath)
+		if blockDevice {
+			targetDevNum, err := deviceNumber(targetPath)
+			if err == nil && targetDevNum == uint64(devStat.Rdev) {
+				errMsg := fmt.Sprintf("Target path %s already published as block device to the mpath device %s", targetPath, stagingDev.Device.AltFullPathName)
+				log.Error("Error: ", errMsg)
+				return status.Error(codes.Internal, errMsg)
+			}
+			// The target was created before the device numbers were reassigned (for example by a
+			// node reboot) and may now resolve to another volume. It must never be reused.
+			log.Warnf("Replacing the stale block device at target path %s as it does not resolve to the staged device %s",
+				targetPath, stagingDev.Device.AltFullPathName)
+			if err := os.Remove(targetPath); err != nil {
+				return status.Error(codes.Internal,
+					fmt.Sprintf("Error removing the stale target block device %s, err: %s", targetPath, err.Error()))
+			}
+		} else if exists {
+			// Remove the target path before creating the symlink
+			log.Tracef("Removing the target block device %s before creating block device to the mpath device", targetPath)
+			if err := util.FileDelete(targetPath); err != nil {
+				return status.Error(codes.Internal,
+					fmt.Sprintf("Error removing the target block device %s before creating block device to the mpath device, err: %s",
+						targetPath, err.Error()))
+			}
 		}
 
 		rawDeviceMajor := int(unix.Major(uint64(devStat.Rdev)))
@@ -1423,6 +1498,15 @@ func (driver *Driver) createPublishEphemeralVolume(
 	return nil
 }
 
+// deviceNumber returns the device number of the device node at the given path. Symlinks are followed.
+func deviceNumber(devicePath string) (uint64, error) {
+	var devStat unix.Stat_t
+	if err := unix.Stat(devicePath, &devStat); err != nil {
+		return 0, err
+	}
+	return uint64(devStat.Rdev), nil
+}
+
 // isVolumePublished returns true if the volume is already published, else returns false
 func (driver *Driver) isVolumePublished(
 	volumeID string,
@@ -1460,6 +1544,25 @@ func (driver *Driver) isVolumePublished(
 		if !blockDevice {
 			log.Tracef("Target path %s is not a block device to the mpath device %s", targetPath, stagingDev.Device.AltFullPathName)
 			return false, nil // Not published yet as symlink does not exists
+		}
+
+		// A device node keeps the major:minor it was created with, and those are reassigned when
+		// the node reboots. Treat the target as published only if it still resolves to the staged device.
+		targetDevNum, err := deviceNumber(targetPath)
+		if err != nil {
+			log.Warnf("Target path %s does not resolve to a device, err: %v", targetPath, err.Error())
+			return false, nil // Not published as the target is stale
+		}
+		stagedDevNum, err := deviceNumber(stagingDev.Device.AltFullPathName)
+		if err != nil {
+			log.Warnf("Staged device %s is not present on the node, err: %v", stagingDev.Device.AltFullPathName, err.Error())
+			return false, nil // Cannot be published as the staged device is missing
+		}
+		if targetDevNum != stagedDevNum {
+			log.Warnf("Target path %s resolves to device %d:%d but the staged device %s is %d:%d",
+				targetPath, unix.Major(targetDevNum), unix.Minor(targetDevNum),
+				stagingDev.Device.AltFullPathName, unix.Major(stagedDevNum), unix.Minor(stagedDevNum))
+			return false, nil // Not published as the target is stale
 		}
 
 		log.Tracef("Target path %s exists on the node", targetPath)

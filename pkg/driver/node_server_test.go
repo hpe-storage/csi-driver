@@ -3,6 +3,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"io/ioutil"
 	"strings"
 	"os"
@@ -11,8 +12,10 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/hpe-storage/common-host-libs/chapi"
+	"github.com/hpe-storage/common-host-libs/model"
 	"github.com/hpe-storage/common-host-libs/storageprovider"
 	"github.com/hpe-storage/csi-driver/pkg/flavor/vanilla"
+	"golang.org/x/sys/unix"
 )
 
 const defaultVolumeID = "testVolID"
@@ -271,3 +274,175 @@ func TestValidateStorageClassBoolParam(t *testing.T) {
 	}
 }
 
+var blockVolumeCapability = &csi.VolumeCapability{
+	AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}},
+}
+
+func TestIsVolumePublishedBlockTarget(t *testing.T) {
+	driver := &Driver{chapiDriver: &chapi.FakeDriver{}}
+
+	// A symlink is accepted as a block target, so existing device nodes can stand in for the
+	// volumes without the privileges needed to create device nodes.
+	testCases := []struct {
+		name         string
+		targetDevice string
+		stagedDevice string
+		published    bool
+	}{
+		{name: "target resolves to the staged device", targetDevice: "/dev/null", stagedDevice: "/dev/null", published: true},
+		{name: "target resolves to another device", targetDevice: "/dev/zero", stagedDevice: "/dev/null", published: false},
+		{name: "staged device is missing", targetDevice: "/dev/null", stagedDevice: "/dev/missing-device", published: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			targetPath := filepath.Join(t.TempDir(), "target")
+			if err := os.Symlink(tc.targetDevice, targetPath); err != nil {
+				t.Fatalf("Failed to set up the target path: %v", err)
+			}
+			stagingDev := &StagingDevice{
+				VolumeID:         defaultVolumeID,
+				VolumeAccessMode: model.BlockType,
+				Device:           &model.Device{AltFullPathName: tc.stagedDevice},
+			}
+
+			published, err := driver.isVolumePublished(defaultVolumeID, targetPath, blockVolumeCapability, nil, stagingDev)
+			if err != nil {
+				t.Fatalf("Got unexpected err: %v", err)
+			}
+			if published != tc.published {
+				t.Fatalf("Expected published to be %v but got %v", tc.published, published)
+			}
+		})
+	}
+}
+
+func TestNodePublishVolumeReplacesStaleBlockTarget(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("creating device nodes requires root")
+	}
+	driver := &Driver{chapiDriver: &chapi.FakeDriver{}}
+
+	stagedDevNum, err := deviceNumber("/dev/null")
+	if err != nil {
+		t.Fatalf("Failed to read the device number of the staged device: %v", err)
+	}
+	otherDevNum, err := deviceNumber("/dev/zero")
+	if err != nil {
+		t.Fatalf("Failed to read the device number of the other device: %v", err)
+	}
+
+	tempDir := t.TempDir()
+	stagingPath := filepath.Join(tempDir, "staging")
+	stagingDev := &StagingDevice{
+		VolumeID:         defaultVolumeID,
+		VolumeAccessMode: model.BlockType,
+		Device:           &model.Device{AltFullPathName: "/dev/null"},
+	}
+	if err := writeData(stagingPath, deviceInfoFileName, stagingDev); err != nil {
+		t.Fatalf("Failed to set up the staged device info: %v", err)
+	}
+	// The target left behind by an earlier publish now carries the device number of another device
+	targetPath := filepath.Join(tempDir, "target")
+	if err := unix.Mknod(targetPath, unix.S_IFBLK|0660, int(otherDevNum)); err != nil {
+		t.Fatalf("Failed to set up the stale target path: %v", err)
+	}
+
+	if err := driver.nodePublishVolume(defaultVolumeID, stagingPath, targetPath, blockVolumeCapability, nil, false, nil, nil); err != nil {
+		t.Fatalf("Got unexpected err: %v", err)
+	}
+
+	targetDevNum, err := deviceNumber(targetPath)
+	if err != nil {
+		t.Fatalf("Failed to read the device number of the target path: %v", err)
+	}
+	if targetDevNum != stagedDevNum {
+		t.Fatalf("Expected the target path to resolve to the staged device %d but got %d", stagedDevNum, targetDevNum)
+	}
+}
+
+// liveDeviceDriver reports the given device as the device that is present on the node
+type liveDeviceDriver struct {
+	chapi.FakeDriver
+	device *model.Device
+	err    error
+}
+
+func (driver *liveDeviceDriver) GetDevice(*model.Volume) (*model.Device, error) {
+	return driver.device, driver.err
+}
+
+func TestIsVolumeStagedRefreshesBlockDeviceInfo(t *testing.T) {
+	testCases := []struct {
+		name          string
+		lookupErr     error
+		expectedPath  string
+		expectedMinor string
+		expectedSlave string
+	}{
+		{name: "device moved", expectedPath: "dm-1", expectedMinor: "1", expectedSlave: "sde"},
+		{name: "device lookup fails", lookupErr: errors.New("lookup failed"), expectedPath: "dm-2", expectedMinor: "2", expectedSlave: "sdc"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stagingPath := t.TempDir()
+			// The staged device path has to exist for the volume to count as staged
+			devicePath := filepath.Join(stagingPath, "mpatha")
+			if err := os.WriteFile(devicePath, nil, 0600); err != nil {
+				t.Fatalf("Failed to set up the device path: %v", err)
+			}
+			stagingDev := &StagingDevice{
+				VolumeID:         defaultVolumeID,
+				VolumeAccessMode: model.BlockType,
+				Device: &model.Device{
+					SerialNumber:    "serial",
+					Pathname:        "dm-2",
+					Major:           "252",
+					Minor:           "2",
+					AltFullPathName: devicePath,
+					MpathName:       "mpatha",
+					Slaves:          []string{"sdc"},
+					TargetScope:     "volume",
+				},
+			}
+			if err := writeData(stagingPath, deviceInfoFileName, stagingDev); err != nil {
+				t.Fatalf("Failed to set up the staged device info: %v", err)
+			}
+			driver := &Driver{chapiDriver: &liveDeviceDriver{
+				device: &model.Device{
+					SerialNumber:    "serial",
+					Pathname:        "dm-1",
+					Major:           "252",
+					Minor:           "1",
+					AltFullPathName: devicePath,
+					MpathName:       "mpatha",
+					Slaves:          []string{"sde"},
+				},
+				err: tc.lookupErr,
+			}}
+
+			staged, err := driver.isVolumeStaged(defaultVolumeID, stagingPath, "", model.BlockType, blockVolumeCapability,
+				nil, map[string]string{serialNumberKey: "serial"}, nil)
+			if err != nil {
+				t.Fatalf("Got unexpected err: %v", err)
+			}
+			if !staged {
+				t.Fatal("Expected the volume to be staged")
+			}
+
+			saved, err := readStagedDeviceInfo(stagingPath)
+			if err != nil {
+				t.Fatalf("Failed to read the staged device info: %v", err)
+			}
+			if saved.Device.Pathname != tc.expectedPath || saved.Device.Minor != tc.expectedMinor ||
+				len(saved.Device.Slaves) != 1 || saved.Device.Slaves[0] != tc.expectedSlave {
+				t.Fatalf("Expected path %s, minor %s and slave %s but got %+v",
+					tc.expectedPath, tc.expectedMinor, tc.expectedSlave, saved.Device)
+			}
+			if saved.Device.TargetScope != "volume" {
+				t.Fatalf("Expected the target scope to be kept but got %q", saved.Device.TargetScope)
+			}
+		})
+	}
+}
