@@ -241,7 +241,8 @@ func HandleIscsiDiscovery(volume *model.Volume) (err error) {
 	return handleIscsiDiscoveryForBackend(volume)
 }
 func handleIscsiDiscoveryForBackend(volume *model.Volume) (err error) {
-	log.Tracef(">>>>> handleIscsiDiscoveryForBackend for volume obj : %v", volume)
+	log.Tracef(">>>>> handleIscsiDiscoveryForBackend for volume %s, lun %s, targets %v, discoveryIPs %v",
+		volume.SerialNumber, volume.LunID, volume.TargetNames(), volume.DiscoveryIPs)
 	defer log.Tracef("<<<<< handleIscsiDiscoveryForBackend")
 	// determine if all required targets are already logged-in
 	loggedIn, err := areTargetsLoggedIn(volume.TargetNames())

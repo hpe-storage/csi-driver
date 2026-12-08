@@ -397,7 +397,8 @@ func setAltFullPathName(dev *model.Device) (err error) {
 
 // Helper function to perform rescan and detect the newly attached volume (FC/iSCSI volume)
 func rescanLoginVolume(volume *model.Volume) error {
-	log.Traceln(">>>>> rescanLoginVolume", volume, "and accessProtocol", volume.AccessProtocol)
+	log.Tracef(">>>>> rescanLoginVolume serial %s, lun %s, accessProtocol %s, targets %v, discoveryIPs %v",
+		volume.SerialNumber, volume.LunID, volume.AccessProtocol, volume.TargetNames(), volume.DiscoveryIPs)
 	log.Traceln(">>>>> rescanLoginVolume Nqn", volume.Nqn, "and TargetAddress", volume.TargetAddress)
 	defer log.Traceln("<<<< rescanLoginVolume")
 	var err error
@@ -478,7 +479,8 @@ func rescanLoginVolume(volume *model.Volume) error {
 }
 
 func rescanLoginVolumeForBackend(volObj *model.Volume) error {
-	log.Traceln("Called rescanLoginVolumeForBackend", volObj, "and accessProtocol", volObj.AccessProtocol)
+	log.Tracef("Called rescanLoginVolumeForBackend serial %s, lun %s, accessProtocol %s, targets %v, targetAddress %s, discoveryIPs %v",
+		volObj.SerialNumber, volObj.LunID, volObj.AccessProtocol, volObj.TargetNames(), volObj.TargetAddress, volObj.DiscoveryIPs)
 	var err error
 	if strings.EqualFold(volObj.AccessProtocol, "fc") {
 		// FC volume — scope rescan to hosts connected to this volume's target ports
