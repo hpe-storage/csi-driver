@@ -390,9 +390,13 @@ func (driver *Driver) isVolumeStaged(
 			log.Infof("Device path %s does not exist on the node", stagingDev.Device.AltFullPathName)
 			return false, nil // Not staged yet as targetPath does not exists
 		}
-		if err := driver.refreshStagedBlockDevice(stagingTargetPath, stagingDev, publishContext); err != nil {
+		confirmed, err := driver.refreshStagedBlockDevice(stagingTargetPath, stagingDev, publishContext)
+		if err != nil {
 			return false, status.Error(codes.Internal,
 				fmt.Sprintf("Failed to refresh the staged device info for volume %s, err: %s", volumeID, err.Error()))
+		}
+		if !confirmed {
+			return false, nil // Not staged as the staged device is not the device of this volume
 		}
 	}
 
@@ -421,11 +425,12 @@ func (driver *Driver) isVolumeStaged(
 // refreshStagedBlockDevice updates the staged device info of an already staged block volume from
 // the live device, which is looked up by serial number. Device names and numbers are reassigned
 // when the node reboots, so the values saved at stage time cannot be trusted afterwards.
-// The staged info is left as is when the live device cannot be found.
+// It returns false when the staged device cannot be confirmed to be the device of the volume,
+// in which case the volume has to be staged again.
 func (driver *Driver) refreshStagedBlockDevice(
 	stagingTargetPath string,
 	stagingDev *StagingDevice,
-	publishContext map[string]string) error {
+	publishContext map[string]string) (bool, error) {
 
 	staged := stagingDev.Device
 	serialNumber := publishContext[serialNumberKey]
@@ -438,9 +443,17 @@ func (driver *Driver) refreshStagedBlockDevice(
 		AccessProtocol: publishContext[accessProtocolKey],
 	})
 	if err != nil || live == nil {
-		log.Warnf("Unable to find the live device with serial number %s to verify the staged device %s, err: %v",
+		// The staged path may now belong to another volume, so without the live device it is
+		// kept only if the kernel still identifies it as this volume
+		if deviceCarriesSerial(staged.AltFullPathName, serialNumber) ||
+			deviceCarriesSerial(staged.AltFullPathName, staged.SerialNumber) {
+			log.Warnf("Unable to find the live device with serial number %s, keeping the staged device %s as it still carries the serial number of the volume, err: %v",
+				serialNumber, staged.AltFullPathName, err)
+			return true, nil
+		}
+		log.Warnf("Unable to find the live device with serial number %s and the staged device %s does not carry the serial number of the volume, err: %v",
 			serialNumber, staged.AltFullPathName, err)
-		return nil
+		return false, nil
 	}
 
 	// Only fields that the live lookup filled in are refreshed, as not every protocol reports all of them
@@ -462,12 +475,40 @@ func (driver *Driver) refreshStagedBlockDevice(
 		changed = true
 	}
 	if !changed {
-		return nil
+		return true, nil
 	}
 
 	log.Infof("Staged device info for volume %s was stale (%s), refreshed it from the live device (path %s, %s, %s:%s)",
 		stagingDev.VolumeID, before, staged.Pathname, staged.AltFullPathName, staged.Major, staged.Minor)
-	return writeData(stagingTargetPath, deviceInfoFileName, stagingDev)
+	return true, writeData(stagingTargetPath, deviceInfoFileName, stagingDev)
+}
+
+// sysDevBlockDir is where the kernel exposes the block devices by their device number
+var sysDevBlockDir = "/sys/dev/block"
+
+// deviceCarriesSerial returns true if the kernel identifies the device at the given path with the
+// given volume serial number, which is the end of the UUID of a multipath map and of the NGUID
+// and WWID of an NVMe namespace.
+func deviceCarriesSerial(devicePath string, serialNumber string) bool {
+	if serialNumber == "" {
+		return false
+	}
+	devNum, err := deviceNumber(devicePath)
+	if err != nil {
+		return false
+	}
+	sysDevicePath := filepath.Join(sysDevBlockDir, fmt.Sprintf("%d:%d", unix.Major(devNum), unix.Minor(devNum)))
+	for _, identityFile := range []string{"dm/uuid", "nguid", "wwid"} {
+		identity, err := os.ReadFile(filepath.Join(sysDevicePath, identityFile))
+		if err != nil {
+			continue
+		}
+		normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(string(identity)), "-", ""))
+		if strings.HasSuffix(normalized, strings.ToLower(serialNumber)) {
+			return true
+		}
+	}
+	return false
 }
 
 // sameElements returns true if both lists hold the same strings, in any order

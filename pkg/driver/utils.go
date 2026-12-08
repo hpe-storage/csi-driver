@@ -103,20 +103,42 @@ func writeData(dir string, fileName string, data interface{}) error {
 		return err
 	}
 
-	// Write to file
-	err = ioutil.WriteFile(dataFilePath, jsonData, 0600)
+	// Write to a temporary file and rename it over the data file, so that the data file is
+	// never left truncated or partly written
+	tmpFilePath := dataFilePath + tmpDataFileSuffix
+	if err = writeFileSynced(tmpFilePath, jsonData); err == nil {
+		err = os.Rename(tmpFilePath, dataFilePath)
+	}
 	if err != nil {
 		log.Errorf("Failed to write to file [%s], %v", dataFilePath, err.Error())
+		_ = os.Remove(tmpFilePath)
 		return err
 	}
 	log.Tracef("Data file [%s] saved successfully", dataFilePath)
 	return nil
 }
 
+// writeFileSynced writes the data to the file and flushes it to the disk
+func writeFileSynced(filePath string, data []byte) error {
+	file, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err = file.Write(data); err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
 func removeDataFile(dirPath string, fileName string) error {
 	log.Tracef(">>>>> removeDataFile, dir: %s, fileName: %s", dirPath, fileName)
 	defer log.Trace("<<<<< removeDataFile")
 	filePath := path.Join(dirPath, fileName)
+	// An interrupted write can leave the temporary file behind
+	_ = os.Remove(filePath + tmpDataFileSuffix)
 	return util.FileDelete(filePath)
 }
 

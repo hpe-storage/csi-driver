@@ -60,6 +60,9 @@ const (
 	// deviceInfoFileName is used to store the device details in a JSON file
 	deviceInfoFileName = "deviceInfo.json"
 
+	// tmpDataFileSuffix is appended to the name of a data file while it is being written
+	tmpDataFileSuffix = ".tmp"
+
 	// volDataFileName stores the volume data
 	volDataFileName = "vol_data.json"
 
