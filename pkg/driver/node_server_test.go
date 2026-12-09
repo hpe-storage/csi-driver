@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/ioutil"
 	"strings"
 	"os"
@@ -341,11 +342,14 @@ func TestNodePublishVolumeReplacesStaleBlockTarget(t *testing.T) {
 	stagingDev := &StagingDevice{
 		VolumeID:         defaultVolumeID,
 		VolumeAccessMode: model.BlockType,
-		Device:           &model.Device{AltFullPathName: "/dev/null"},
+		Device:           &model.Device{SerialNumber: "serial", AltFullPathName: "/dev/null"},
 	}
 	if err := writeData(stagingPath, deviceInfoFileName, stagingDev); err != nil {
 		t.Fatalf("Failed to set up the staged device info: %v", err)
 	}
+	useKernelDevices(t)
+	addKernelDevice(t, fmt.Sprintf("%d:%d", unix.Major(stagedDevNum), unix.Minor(stagedDevNum)),
+		map[string]string{"dm/uuid": "mpath-3serial\n"})
 	// The target left behind by an earlier publish now carries the device number of another device
 	targetPath := filepath.Join(tempDir, "target")
 	if err := unix.Mknod(targetPath, unix.S_IFBLK|0660, int(otherDevNum)); err != nil {
@@ -378,21 +382,31 @@ func (driver *liveDeviceDriver) GetDevice(*model.Volume) (*model.Device, error) 
 	return driver.device, driver.err
 }
 
-// useKernelMultipathMap makes the kernel report a multipath map with the given UUID for a device
-// path that is a regular file, as a regular file has the device number 0:0
-func useKernelMultipathMap(t *testing.T, uuid string) {
-	kernelDevicePath := filepath.Join(t.TempDir(), "0:0")
-	for file, content := range map[string]string{"dm/uuid": uuid + "\n", "slaves/sdx": ""} {
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(kernelDevicePath, file)), 0750); err != nil {
+// useKernelDevices makes the kernel report no block devices but those added with addKernelDevice
+func useKernelDevices(t *testing.T) {
+	realSysDevBlockDir := sysDevBlockDir
+	sysDevBlockDir = t.TempDir()
+	t.Cleanup(func() { sysDevBlockDir = realSysDevBlockDir })
+}
+
+// addKernelDevice makes the kernel report a block device with the given device number and files
+func addKernelDevice(t *testing.T, number string, files map[string]string) {
+	for file, content := range files {
+		filePath := filepath.Join(sysDevBlockDir, number, file)
+		if err := os.MkdirAll(filepath.Dir(filePath), 0750); err != nil {
 			t.Fatalf("Failed to set up the kernel device info: %v", err)
 		}
-		if err := os.WriteFile(filepath.Join(kernelDevicePath, file), []byte(content), 0600); err != nil {
+		if err := os.WriteFile(filePath, []byte(content), 0600); err != nil {
 			t.Fatalf("Failed to set up the kernel device info: %v", err)
 		}
 	}
-	realSysDevBlockDir := sysDevBlockDir
-	sysDevBlockDir = filepath.Dir(kernelDevicePath)
-	t.Cleanup(func() { sysDevBlockDir = realSysDevBlockDir })
+}
+
+// useKernelMultipathMap makes the kernel report a multipath map with the given UUID for a device
+// path that is a regular file, as a regular file has the device number 0:0
+func useKernelMultipathMap(t *testing.T, uuid string) {
+	useKernelDevices(t)
+	addKernelDevice(t, "0:0", map[string]string{"dm/uuid": uuid + "\n", "slaves/sdx": ""})
 }
 
 // stageBlockDevice saves the device info of a block volume that is staged on the given device path
@@ -420,27 +434,41 @@ func stageBlockDevice(t *testing.T, stagingPath string, devicePath string, seria
 }
 
 func TestIsVolumeStagedRefreshesBlockDeviceInfo(t *testing.T) {
+	// The staged device info holds path dm-2, minor 2 and slave sdc. The kernel reports minor 0
+	// and slave sdx for the staged device, and the lookup by serial number minor 1 and slave sde.
+	const kernel, lookup, unchanged = "0", "1", "2"
+	slaves := map[string]string{kernel: "sdx", lookup: "sde", unchanged: "sdc"}
+
 	testCases := []struct {
-		name          string
-		kernelUUID    string
-		noSerial      bool
-		lookupErr     error
-		staged        bool
-		lookups       int
-		expectedPath  string
-		expectedMinor string
-		expectedSlave string
+		name       string
+		kernelUUID string // of the staged device
+		// files of the multipath map that the kernel reports for the volume next to the staged device
+		volumeMap map[string]string
+		noSerial  bool
+		lookupErr error
+		staged    bool
+		expectErr bool
+		lookups   int
+		minor     string
 	}{
 		{name: "the kernel identifies the staged device as the volume", kernelUUID: "mpath-3serial",
-			staged: true, lookups: 0, expectedPath: "dm-0", expectedMinor: "0", expectedSlave: "sdx"},
+			staged: true, lookups: 0, minor: kernel},
 		{name: "the staged device is another volume and the volume is found by serial number", kernelUUID: "mpath-3other",
-			staged: true, lookups: 1, expectedPath: "dm-1", expectedMinor: "1", expectedSlave: "sde"},
-		{name: "the staged device is another volume and the volume is not found", kernelUUID: "mpath-3other", lookupErr: errors.New("lookup failed"),
-			staged: false, lookups: 1, expectedPath: "dm-2", expectedMinor: "2", expectedSlave: "sdc"},
+			staged: true, lookups: 1, minor: lookup},
+		{name: "the staged device is another volume and the volume is not found", kernelUUID: "mpath-3other",
+			lookupErr: errors.New("device not found"), staged: false, lookups: 1, minor: unchanged},
+		{name: "the staged device is another volume and the lookup of the volume fails", kernelUUID: "mpath-3other",
+			volumeMap: map[string]string{"dm/uuid": "mpath-3serial\n", "slaves/sdy": ""},
+			lookupErr: errors.New("lookup failed"), expectErr: true, lookups: 1, minor: unchanged},
+		{name: "the staged device is another volume and the map of the volume has no paths", kernelUUID: "mpath-3other",
+			volumeMap: map[string]string{"dm/uuid": "mpath-3serial\n"},
+			lookupErr: errors.New("device not found"), staged: false, lookups: 1, minor: unchanged},
 		{name: "the staged device is a partition of the volume and the volume is found by serial number", kernelUUID: "part1-mpath-3serial",
-			staged: true, lookups: 1, expectedPath: "dm-1", expectedMinor: "1", expectedSlave: "sde"},
+			staged: true, lookups: 1, minor: lookup},
+		{name: "the staged device is an encryption mapping of the volume and the volume is found by serial number",
+			kernelUUID: "CRYPT-LUKS2-0123456789abcdef0123456789abcdef-enc-3serial", staged: true, lookups: 1, minor: lookup},
 		{name: "no serial number is known", kernelUUID: "mpath-3other", noSerial: true,
-			staged: true, lookups: 0, expectedPath: "dm-2", expectedMinor: "2", expectedSlave: "sdc"},
+			expectErr: true, lookups: 0, minor: unchanged},
 	}
 
 	for _, tc := range testCases {
@@ -453,6 +481,9 @@ func TestIsVolumeStagedRefreshesBlockDeviceInfo(t *testing.T) {
 			}
 			stageBlockDevice(t, stagingPath, devicePath, serialNumber)
 			useKernelMultipathMap(t, tc.kernelUUID)
+			if tc.volumeMap != nil {
+				addKernelDevice(t, "252:9", tc.volumeMap)
+			}
 			chapiDriver := &liveDeviceDriver{
 				device: &model.Device{
 					SerialNumber:    "serial",
@@ -469,8 +500,8 @@ func TestIsVolumeStagedRefreshesBlockDeviceInfo(t *testing.T) {
 
 			staged, err := driver.isVolumeStaged(defaultVolumeID, stagingPath, "", model.BlockType, blockVolumeCapability,
 				nil, publishContext, nil)
-			if err != nil {
-				t.Fatalf("Got unexpected err: %v", err)
+			if (err != nil) != tc.expectErr {
+				t.Fatalf("Expected an error to be %v but got err: %v", tc.expectErr, err)
 			}
 			if staged != tc.staged {
 				t.Fatalf("Expected staged to be %v but got %v", tc.staged, staged)
@@ -483,13 +514,57 @@ func TestIsVolumeStagedRefreshesBlockDeviceInfo(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Failed to read the staged device info: %v", err)
 			}
-			if saved.Device.Pathname != tc.expectedPath || saved.Device.Minor != tc.expectedMinor ||
-				len(saved.Device.Slaves) != 1 || saved.Device.Slaves[0] != tc.expectedSlave {
-				t.Fatalf("Expected path %s, minor %s and slave %s but got %+v",
-					tc.expectedPath, tc.expectedMinor, tc.expectedSlave, saved.Device)
+			if saved.Device.Pathname != "dm-"+tc.minor || saved.Device.Minor != tc.minor ||
+				len(saved.Device.Slaves) != 1 || saved.Device.Slaves[0] != slaves[tc.minor] {
+				t.Fatalf("Expected path dm-%s, minor %s and slave %s but got %+v",
+					tc.minor, tc.minor, slaves[tc.minor], saved.Device)
 			}
 			if saved.Device.TargetScope != "volume" {
 				t.Fatalf("Expected the target scope to be kept but got %q", saved.Device.TargetScope)
+			}
+		})
+	}
+}
+
+func TestKernelDeviceWithSerialComparesWholeSerialNumber(t *testing.T) {
+	const serialNumber = "60002ac00005017c0002acf80002b114"
+	const endOfSerialNumber = "0002acf80002b114"
+
+	testCases := []struct {
+		name         string
+		identityFile string
+		identity     string
+		serialNumber string
+		found        bool
+	}{
+		{name: "multipath map", identityFile: "dm/uuid", identity: "mpath-3" + serialNumber, serialNumber: serialNumber, found: true},
+		{name: "multipath map with another type of identifier and case", identityFile: "dm/uuid",
+			identity: "mpath-2" + strings.ToUpper(serialNumber), serialNumber: serialNumber, found: true},
+		{name: "multipath map of a longer serial number", identityFile: "dm/uuid", identity: "mpath-3" + serialNumber,
+			serialNumber: endOfSerialNumber, found: false},
+		{name: "NVMe namespace by NGUID", identityFile: "nguid", identity: "60002ac0-0005-017c-0002-acf80002b114",
+			serialNumber: serialNumber, found: true},
+		{name: "NVMe namespace by NGUID of a longer serial number", identityFile: "nguid", identity: "60002ac0-0005-017c-0002-acf80002b114",
+			serialNumber: endOfSerialNumber, found: false},
+		{name: "NVMe namespace by WWID", identityFile: "wwid", identity: "eui." + serialNumber, serialNumber: serialNumber, found: true},
+		{name: "NVMe namespace by WWID of a longer serial number", identityFile: "wwid", identity: "eui." + serialNumber,
+			serialNumber: endOfSerialNumber, found: false},
+		{name: "NVMe namespace by a WWID that is not an NGUID", identityFile: "wwid", identity: "uuid." + serialNumber,
+			serialNumber: serialNumber, found: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// A regular file has the device number 0:0
+			devicePath := filepath.Join(t.TempDir(), "device")
+			if err := os.WriteFile(devicePath, nil, 0600); err != nil {
+				t.Fatalf("Failed to set up the device path: %v", err)
+			}
+			useKernelDevices(t)
+			addKernelDevice(t, "0:0", map[string]string{tc.identityFile: tc.identity + "\n"})
+
+			if found := kernelDeviceWithSerial(devicePath, tc.serialNumber) != nil; found != tc.found {
+				t.Fatalf("Expected the device to be found to be %v but got %v", tc.found, found)
 			}
 		})
 	}
@@ -534,6 +609,36 @@ func TestRemoveDataFileRemovesInterruptedWrite(t *testing.T) {
 	}
 	if len(left) != 0 {
 		t.Fatalf("Expected the directory to be empty but found %d file(s), first: %s", len(left), left[0].Name())
+	}
+}
+
+func TestRemoveDataFileKeepsInterruptedWriteOfOtherDirectory(t *testing.T) {
+	// The name of the directory is a pattern that matches the name of the other directory
+	root := t.TempDir()
+	dir, otherDir := filepath.Join(root, "vol[1]"), filepath.Join(root, "vol1")
+	tmpFileName := deviceInfoFileName + tmpDataFileSuffix + "123"
+	for _, d := range []string{dir, otherDir} {
+		if err := os.Mkdir(d, 0750); err != nil {
+			t.Fatalf("Failed to set up %s: %v", d, err)
+		}
+		if err := os.WriteFile(filepath.Join(d, tmpFileName), []byte("{}"), 0600); err != nil {
+			t.Fatalf("Failed to set up %s: %v", d, err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, deviceInfoFileName), []byte("{}"), 0600); err != nil {
+		t.Fatalf("Failed to set up the data file: %v", err)
+	}
+
+	if err := removeDataFile(dir, deviceInfoFileName); err != nil {
+		t.Fatalf("Got unexpected err: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, tmpFileName)); !os.IsNotExist(err) {
+		t.Fatalf("Expected the interrupted write to be removed, err: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(otherDir, tmpFileName)); err != nil {
+		t.Fatalf("Expected the interrupted write of the other directory to be kept, err: %v", err)
 	}
 }
 

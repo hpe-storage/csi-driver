@@ -139,9 +139,11 @@ func removeDataFile(dirPath string, fileName string) error {
 	defer log.Trace("<<<<< removeDataFile")
 	filePath := path.Join(dirPath, fileName)
 	// An interrupted write can leave its temporary file behind
-	if tmpFilePaths, err := filepath.Glob(filePath + tmpDataFileSuffix + "*"); err == nil {
-		for _, tmpFilePath := range tmpFilePaths {
-			_ = os.Remove(tmpFilePath)
+	if entries, err := os.ReadDir(dirPath); err == nil {
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), fileName+tmpDataFileSuffix) {
+				_ = os.Remove(filepath.Join(dirPath, entry.Name()))
+			}
 		}
 	}
 	return util.FileDelete(filePath)

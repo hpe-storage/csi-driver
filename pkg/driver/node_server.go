@@ -429,7 +429,8 @@ func (driver *Driver) isVolumeStaged(
 // The kernel is asked first. The device is looked up by serial number only when the kernel does
 // not identify the staged path as the volume, as that lookup queries multipathd under a lock
 // that is shared with the teardown of devices.
-// It returns false when the device of the volume cannot be found.
+// It returns false when the device of the volume is not present on the node, and an error when
+// the staged device cannot be confirmed for any other reason.
 func (driver *Driver) refreshStagedBlockDevice(
 	stagingTargetPath string,
 	stagingDev *StagingDevice,
@@ -441,10 +442,10 @@ func (driver *Driver) refreshStagedBlockDevice(
 		serialNumber = staged.SerialNumber
 	}
 	if serialNumber == "" {
-		// A lookup without a serial number would return the device of any volume
-		log.Warnf("No serial number is known for volume %s, the staged device %s cannot be confirmed",
+		// The serial number is the only identity of the volume on the node. A lookup without it
+		// would return the device of any volume.
+		return false, fmt.Errorf("no serial number is known for volume %s, the staged device %s cannot be confirmed",
 			stagingDev.VolumeID, staged.AltFullPathName)
-		return true, nil
 	}
 
 	// Every value that can be refreshed is described, so that the log shows what changed
@@ -484,6 +485,12 @@ func (driver *Driver) refreshStagedBlockDevice(
 			AccessProtocol: publishContext[accessProtocolKey],
 		})
 		if err != nil || live == nil {
+			// The lookup reports a device that is not present as an error as well. Staging again
+			// a device that is present would remove it first, also when it is in use.
+			if err != nil && kernelHasDeviceWithSerial(serialNumber) {
+				return false, fmt.Errorf("the device with the serial number %s of volume %s is present on the node but its lookup failed, err: %v",
+					serialNumber, stagingDev.VolumeID, err)
+			}
 			log.Warnf("The staged device %s does not carry the serial number %s of the volume and no device with it was found, err: %v",
 				staged.AltFullPathName, serialNumber, err)
 			return false, nil
@@ -502,6 +509,9 @@ func (driver *Driver) refreshStagedBlockDevice(
 
 	log.Infof("Staged device info for volume %s was stale (%s), refreshed it from the live device (%s)",
 		stagingDev.VolumeID, before, describe())
+	// Nothing keeps a NodeUnstageVolume call that the caller has given up on from removing the
+	// staged device info just before this write, which would then save it again (CON-4959). The
+	// saved info is not trusted as it is: it is confirmed as above each time it is used.
 	return true, writeData(stagingTargetPath, deviceInfoFileName, stagingDev)
 }
 
@@ -516,30 +526,73 @@ type kernelDevice struct {
 }
 
 // kernelDeviceWithSerial returns what the kernel reports about the device at the given path, if
-// the kernel identifies that device with one of the given volume serial numbers. A serial number
-// is the end of the UUID of a multipath map, and of the NGUID and WWID of an NVMe namespace.
+// the kernel identifies that device with one of the given volume serial numbers.
 // It returns nil for any other device.
 func kernelDeviceWithSerial(devicePath string, serialNumbers ...string) *kernelDevice {
 	devNum, err := deviceNumber(devicePath)
 	if err != nil {
 		return nil
 	}
-	sysDevicePath := filepath.Join(sysDevBlockDir, fmt.Sprintf("%d:%d", unix.Major(devNum), unix.Minor(devNum)))
+	device := readKernelDevice(fmt.Sprintf("%d:%d", unix.Major(devNum), unix.Minor(devNum)), serialNumbers...)
+	if device != nil {
+		device.number = devNum
+	}
+	return device
+}
+
+// kernelHasDeviceWithSerial returns true if a device that the kernel identifies with the given
+// volume serial number is present on the node. A multipath map without paths does not count, as
+// its paths only come back when the volume is staged again.
+func kernelHasDeviceWithSerial(serialNumber string) bool {
+	entries, err := os.ReadDir(sysDevBlockDir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		device := readKernelDevice(entry.Name(), serialNumber)
+		if device != nil && (!device.isMultipathMap || len(device.slaves) > 0) {
+			return true
+		}
+	}
+	return false
+}
+
+// readKernelDevice returns what the kernel reports about the block device with the given name
+// in sysDevBlockDir, if the kernel identifies it with one of the given volume serial numbers.
+// The whole serial number is compared, as the lookup of a device by serial number does: the UUID
+// of a multipath map is "mpath-", one character for the type of the identifier and the serial
+// number. The NGUID of an NVMe namespace is the serial number, and its WWID is "eui." and the
+// serial number. It returns nil for any other device.
+func readKernelDevice(name string, serialNumbers ...string) *kernelDevice {
+	sysDevicePath := filepath.Join(sysDevBlockDir, name)
 	for _, identityFile := range []string{"dm/uuid", "nguid", "wwid"} {
-		identity, err := os.ReadFile(filepath.Join(sysDevicePath, identityFile))
+		content, err := os.ReadFile(filepath.Join(sysDevicePath, identityFile))
 		if err != nil {
 			continue
 		}
-		normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(string(identity)), "-", ""))
-		isMultipathMap := identityFile == "dm/uuid"
-		if isMultipathMap && !strings.HasPrefix(normalized, "mpath") {
-			continue // a partition or an encryption mapping on top of a multipath map
-		}
-		for _, serialNumber := range serialNumbers {
-			if serialNumber == "" || !strings.HasSuffix(normalized, strings.ToLower(serialNumber)) {
+		identity := strings.TrimSpace(string(content))
+		switch identityFile {
+		case "dm/uuid":
+			// Any other UUID is that of a partition or an encryption mapping on top of a multipath map
+			typedIdentity, isMultipathMap := strings.CutPrefix(identity, "mpath-")
+			if !isMultipathMap || typedIdentity == "" {
 				continue
 			}
-			device := &kernelDevice{number: devNum, isMultipathMap: isMultipathMap}
+			identity = typedIdentity[1:]
+		case "nguid":
+			identity = strings.ReplaceAll(identity, "-", "")
+		case "wwid":
+			nguid, isNguid := strings.CutPrefix(identity, "eui.")
+			if !isNguid {
+				continue
+			}
+			identity = nguid
+		}
+		for _, serialNumber := range serialNumbers {
+			if serialNumber == "" || !strings.EqualFold(identity, serialNumber) {
+				continue
+			}
+			device := &kernelDevice{isMultipathMap: identityFile == "dm/uuid"}
 			if slaves, err := os.ReadDir(filepath.Join(sysDevicePath, "slaves")); err == nil {
 				for _, slave := range slaves {
 					device.slaves = append(device.slaves, slave.Name())
