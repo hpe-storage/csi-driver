@@ -422,11 +422,15 @@ func (driver *Driver) isVolumeStaged(
 	return true, nil
 }
 
-// refreshStagedBlockDevice updates the staged device info of an already staged block volume from
-// the live device, which is looked up by serial number. Device names and numbers are reassigned
-// when the node reboots, so the values saved at stage time cannot be trusted afterwards.
-// It returns false when the staged device cannot be confirmed to be the device of the volume,
-// in which case the volume has to be staged again.
+// refreshStagedBlockDevice confirms that the staged device of an already staged block volume is
+// still the device of the volume, and brings the staged device info up to date. Device names and
+// numbers are reassigned when the node reboots, so the values saved at stage time cannot be
+// trusted afterwards.
+// The kernel is asked first. The device is looked up by serial number only when the kernel does
+// not identify the staged path as the volume, as that lookup queries multipathd under a lock
+// that is shared with the teardown of devices.
+// It returns false when the device of the volume cannot be found, in which case the volume has
+// to be staged again.
 func (driver *Driver) refreshStagedBlockDevice(
 	stagingTargetPath string,
 	stagingDev *StagingDevice,
@@ -438,25 +442,6 @@ func (driver *Driver) refreshStagedBlockDevice(
 		serialNumber = staged.SerialNumber
 	}
 
-	live, err := driver.chapiDriver.GetDevice(&model.Volume{
-		SerialNumber:   serialNumber,
-		AccessProtocol: publishContext[accessProtocolKey],
-	})
-	if err != nil || live == nil {
-		// The staged path may now belong to another volume, so without the live device it is
-		// kept only if the kernel still identifies it as this volume
-		if deviceCarriesSerial(staged.AltFullPathName, serialNumber) ||
-			deviceCarriesSerial(staged.AltFullPathName, staged.SerialNumber) {
-			log.Warnf("Unable to find the live device with serial number %s, keeping the staged device %s as it still carries the serial number of the volume, err: %v",
-				serialNumber, staged.AltFullPathName, err)
-			return true, nil
-		}
-		log.Warnf("Unable to find the live device with serial number %s and the staged device %s does not carry the serial number of the volume, err: %v",
-			serialNumber, staged.AltFullPathName, err)
-		return false, nil
-	}
-
-	// Only fields that the live lookup filled in are refreshed, as not every protocol reports all of them
 	before := fmt.Sprintf("path %s, %s, %s:%s", staged.Pathname, staged.AltFullPathName, staged.Major, staged.Minor)
 	changed := false
 	refresh := func(stagedValue *string, liveValue string) {
@@ -465,14 +450,41 @@ func (driver *Driver) refreshStagedBlockDevice(
 			changed = true
 		}
 	}
-	refresh(&staged.Pathname, live.Pathname)
-	refresh(&staged.AltFullPathName, live.AltFullPathName)
-	refresh(&staged.MpathName, live.MpathName)
-	refresh(&staged.Major, live.Major)
-	refresh(&staged.Minor, live.Minor)
-	if len(live.Slaves) > 0 && !sameElements(staged.Slaves, live.Slaves) {
-		staged.Slaves = live.Slaves
-		changed = true
+	refreshSlaves := func(liveSlaves []string) {
+		if len(liveSlaves) > 0 && !sameElements(staged.Slaves, liveSlaves) {
+			staged.Slaves = liveSlaves
+			changed = true
+		}
+	}
+
+	if kernelDev := kernelDeviceWithSerial(staged.AltFullPathName, serialNumber, staged.SerialNumber); kernelDev != nil {
+		// The staged path is still the volume. Only the info of a multipath map holds values
+		// that the kernel assigns: its device number and its paths.
+		if kernelDev.isMultipathMap {
+			major, minor := unix.Major(kernelDev.number), unix.Minor(kernelDev.number)
+			refresh(&staged.Pathname, fmt.Sprintf("dm-%d", minor))
+			refresh(&staged.Major, strconv.FormatUint(uint64(major), 10))
+			refresh(&staged.Minor, strconv.FormatUint(uint64(minor), 10))
+			refreshSlaves(kernelDev.slaves)
+		}
+	} else {
+		// The staged path may now belong to another volume
+		live, err := driver.chapiDriver.GetDevice(&model.Volume{
+			SerialNumber:   serialNumber,
+			AccessProtocol: publishContext[accessProtocolKey],
+		})
+		if err != nil || live == nil {
+			log.Warnf("The staged device %s does not carry the serial number %s of the volume and no device with it was found, err: %v",
+				staged.AltFullPathName, serialNumber, err)
+			return false, nil
+		}
+		// Only fields that the lookup filled in are refreshed, as not every protocol reports all of them
+		refresh(&staged.Pathname, live.Pathname)
+		refresh(&staged.AltFullPathName, live.AltFullPathName)
+		refresh(&staged.MpathName, live.MpathName)
+		refresh(&staged.Major, live.Major)
+		refresh(&staged.Minor, live.Minor)
+		refreshSlaves(live.Slaves)
 	}
 	if !changed {
 		return true, nil
@@ -486,16 +498,21 @@ func (driver *Driver) refreshStagedBlockDevice(
 // sysDevBlockDir is where the kernel exposes the block devices by their device number
 var sysDevBlockDir = "/sys/dev/block"
 
-// deviceCarriesSerial returns true if the kernel identifies the device at the given path with the
-// given volume serial number, which is the end of the UUID of a multipath map and of the NGUID
-// and WWID of an NVMe namespace.
-func deviceCarriesSerial(devicePath string, serialNumber string) bool {
-	if serialNumber == "" {
-		return false
-	}
+// kernelDevice is what the kernel reports about a block device
+type kernelDevice struct {
+	number         uint64   // device number
+	isMultipathMap bool     // a multipath map, else an NVMe namespace
+	slaves         []string // devices that the device is built on
+}
+
+// kernelDeviceWithSerial returns what the kernel reports about the device at the given path, if
+// the kernel identifies that device with one of the given volume serial numbers. A serial number
+// is the end of the UUID of a multipath map, and of the NGUID and WWID of an NVMe namespace.
+// It returns nil for any other device.
+func kernelDeviceWithSerial(devicePath string, serialNumbers ...string) *kernelDevice {
 	devNum, err := deviceNumber(devicePath)
 	if err != nil {
-		return false
+		return nil
 	}
 	sysDevicePath := filepath.Join(sysDevBlockDir, fmt.Sprintf("%d:%d", unix.Major(devNum), unix.Minor(devNum)))
 	for _, identityFile := range []string{"dm/uuid", "nguid", "wwid"} {
@@ -504,11 +521,24 @@ func deviceCarriesSerial(devicePath string, serialNumber string) bool {
 			continue
 		}
 		normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(string(identity)), "-", ""))
-		if strings.HasSuffix(normalized, strings.ToLower(serialNumber)) {
-			return true
+		isMultipathMap := identityFile == "dm/uuid"
+		if isMultipathMap && !strings.HasPrefix(normalized, "mpath") {
+			continue // a partition or an encryption mapping on top of a multipath map
+		}
+		for _, serialNumber := range serialNumbers {
+			if serialNumber == "" || !strings.HasSuffix(normalized, strings.ToLower(serialNumber)) {
+				continue
+			}
+			device := &kernelDevice{number: devNum, isMultipathMap: isMultipathMap}
+			if slaves, err := os.ReadDir(filepath.Join(sysDevicePath, "slaves")); err == nil {
+				for _, slave := range slaves {
+					device.slaves = append(device.slaves, slave.Name())
+				}
+			}
+			return device
 		}
 	}
-	return false
+	return nil
 }
 
 // sameElements returns true if both lists hold the same strings, in any order

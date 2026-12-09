@@ -364,29 +364,36 @@ func TestNodePublishVolumeReplacesStaleBlockTarget(t *testing.T) {
 // liveDeviceDriver reports the given device as the device that is present on the node
 type liveDeviceDriver struct {
 	chapi.FakeDriver
-	device *model.Device
-	err    error
+	device  *model.Device
+	err     error
+	lookups int
 }
 
 func (driver *liveDeviceDriver) GetDevice(*model.Volume) (*model.Device, error) {
+	driver.lookups++
 	return driver.device, driver.err
 }
 
 func TestIsVolumeStagedRefreshesBlockDeviceInfo(t *testing.T) {
 	testCases := []struct {
 		name          string
-		lookupErr     error
 		kernelUUID    string
+		lookupErr     error
 		staged        bool
+		lookups       int
 		expectedPath  string
 		expectedMinor string
 		expectedSlave string
 	}{
-		{name: "device moved", staged: true, expectedPath: "dm-1", expectedMinor: "1", expectedSlave: "sde"},
-		{name: "device lookup fails and the staged device carries the serial number", lookupErr: errors.New("lookup failed"),
-			kernelUUID: "mpath-3serial", staged: true, expectedPath: "dm-2", expectedMinor: "2", expectedSlave: "sdc"},
-		{name: "device lookup fails and the staged device carries another serial number", lookupErr: errors.New("lookup failed"),
-			kernelUUID: "mpath-3other", staged: false, expectedPath: "dm-2", expectedMinor: "2", expectedSlave: "sdc"},
+		// The staged device path is a regular file here, which has the device number 0:0
+		{name: "the kernel identifies the staged device as the volume", kernelUUID: "mpath-3serial",
+			staged: true, lookups: 0, expectedPath: "dm-0", expectedMinor: "0", expectedSlave: "sdx"},
+		{name: "the staged device is another volume and the volume is found by serial number", kernelUUID: "mpath-3other",
+			staged: true, lookups: 1, expectedPath: "dm-1", expectedMinor: "1", expectedSlave: "sde"},
+		{name: "the staged device is another volume and the volume is not found", kernelUUID: "mpath-3other", lookupErr: errors.New("lookup failed"),
+			staged: false, lookups: 1, expectedPath: "dm-2", expectedMinor: "2", expectedSlave: "sdc"},
+		{name: "the staged device is a partition of the volume and the volume is found by serial number", kernelUUID: "part1-mpath-3serial",
+			staged: true, lookups: 1, expectedPath: "dm-1", expectedMinor: "1", expectedSlave: "sde"},
 	}
 
 	for _, tc := range testCases {
@@ -397,19 +404,19 @@ func TestIsVolumeStagedRefreshesBlockDeviceInfo(t *testing.T) {
 			if err := os.WriteFile(devicePath, nil, 0600); err != nil {
 				t.Fatalf("Failed to set up the device path: %v", err)
 			}
-			if tc.kernelUUID != "" {
-				// The staged device path is a regular file here, which has the device number 0:0
-				uuidFile := filepath.Join(t.TempDir(), "0:0", "dm", "uuid")
-				if err := os.MkdirAll(filepath.Dir(uuidFile), 0750); err != nil {
+			kernelDevicePath := filepath.Join(t.TempDir(), "0:0")
+			for file, content := range map[string]string{"dm/uuid": tc.kernelUUID + "\n", "slaves/sdx": ""} {
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(kernelDevicePath, file)), 0750); err != nil {
 					t.Fatalf("Failed to set up the kernel device info: %v", err)
 				}
-				if err := os.WriteFile(uuidFile, []byte(tc.kernelUUID+"\n"), 0600); err != nil {
+				if err := os.WriteFile(filepath.Join(kernelDevicePath, file), []byte(content), 0600); err != nil {
 					t.Fatalf("Failed to set up the kernel device info: %v", err)
 				}
-				realSysDevBlockDir := sysDevBlockDir
-				sysDevBlockDir = filepath.Dir(filepath.Dir(filepath.Dir(uuidFile)))
-				t.Cleanup(func() { sysDevBlockDir = realSysDevBlockDir })
 			}
+			realSysDevBlockDir := sysDevBlockDir
+			sysDevBlockDir = filepath.Dir(kernelDevicePath)
+			t.Cleanup(func() { sysDevBlockDir = realSysDevBlockDir })
+
 			stagingDev := &StagingDevice{
 				VolumeID:         defaultVolumeID,
 				VolumeAccessMode: model.BlockType,
@@ -427,7 +434,7 @@ func TestIsVolumeStagedRefreshesBlockDeviceInfo(t *testing.T) {
 			if err := writeData(stagingPath, deviceInfoFileName, stagingDev); err != nil {
 				t.Fatalf("Failed to set up the staged device info: %v", err)
 			}
-			driver := &Driver{chapiDriver: &liveDeviceDriver{
+			chapiDriver := &liveDeviceDriver{
 				device: &model.Device{
 					SerialNumber:    "serial",
 					Pathname:        "dm-1",
@@ -438,7 +445,8 @@ func TestIsVolumeStagedRefreshesBlockDeviceInfo(t *testing.T) {
 					Slaves:          []string{"sde"},
 				},
 				err: tc.lookupErr,
-			}}
+			}
+			driver := &Driver{chapiDriver: chapiDriver}
 
 			staged, err := driver.isVolumeStaged(defaultVolumeID, stagingPath, "", model.BlockType, blockVolumeCapability,
 				nil, map[string]string{serialNumberKey: "serial"}, nil)
@@ -447,6 +455,9 @@ func TestIsVolumeStagedRefreshesBlockDeviceInfo(t *testing.T) {
 			}
 			if staged != tc.staged {
 				t.Fatalf("Expected staged to be %v but got %v", tc.staged, staged)
+			}
+			if chapiDriver.lookups != tc.lookups {
+				t.Fatalf("Expected %d device lookup(s) by serial number but got %d", tc.lookups, chapiDriver.lookups)
 			}
 
 			saved, err := readStagedDeviceInfo(stagingPath)
