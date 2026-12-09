@@ -424,13 +424,12 @@ func (driver *Driver) isVolumeStaged(
 
 // refreshStagedBlockDevice confirms that the staged device of an already staged block volume is
 // still the device of the volume, and brings the staged device info up to date. Device names and
-// numbers are reassigned when the node reboots, so the values saved at stage time cannot be
-// trusted afterwards.
+// numbers are reassigned when the node reboots, and the names of NVMe devices also when their
+// controllers connect again, so the values saved at stage time cannot be trusted afterwards.
 // The kernel is asked first. The device is looked up by serial number only when the kernel does
 // not identify the staged path as the volume, as that lookup queries multipathd under a lock
 // that is shared with the teardown of devices.
-// It returns false when the device of the volume cannot be found, in which case the volume has
-// to be staged again.
+// It returns false when the device of the volume cannot be found.
 func (driver *Driver) refreshStagedBlockDevice(
 	stagingTargetPath string,
 	stagingDev *StagingDevice,
@@ -441,8 +440,19 @@ func (driver *Driver) refreshStagedBlockDevice(
 	if serialNumber == "" {
 		serialNumber = staged.SerialNumber
 	}
+	if serialNumber == "" {
+		// A lookup without a serial number would return the device of any volume
+		log.Warnf("No serial number is known for volume %s, the staged device %s cannot be confirmed",
+			stagingDev.VolumeID, staged.AltFullPathName)
+		return true, nil
+	}
 
-	before := fmt.Sprintf("path %s, %s, %s:%s", staged.Pathname, staged.AltFullPathName, staged.Major, staged.Minor)
+	// Every value that can be refreshed is described, so that the log shows what changed
+	describe := func() string {
+		return fmt.Sprintf("path %s, %s, %s:%s, slaves %v",
+			staged.Pathname, staged.AltFullPathName, staged.Major, staged.Minor, staged.Slaves)
+	}
+	before := describe()
 	changed := false
 	refresh := func(stagedValue *string, liveValue string) {
 		if liveValue != "" && liveValue != *stagedValue {
@@ -490,8 +500,8 @@ func (driver *Driver) refreshStagedBlockDevice(
 		return true, nil
 	}
 
-	log.Infof("Staged device info for volume %s was stale (%s), refreshed it from the live device (path %s, %s, %s:%s)",
-		stagingDev.VolumeID, before, staged.Pathname, staged.AltFullPathName, staged.Major, staged.Minor)
+	log.Infof("Staged device info for volume %s was stale (%s), refreshed it from the live device (%s)",
+		stagingDev.VolumeID, before, describe())
 	return true, writeData(stagingTargetPath, deviceInfoFileName, stagingDev)
 }
 
@@ -1119,6 +1129,21 @@ func (driver *Driver) nodePublishVolume(
 	if stagingDev == nil {
 		return status.Error(codes.FailedPrecondition,
 			fmt.Sprintf("Staging device is not configured at the staging path %s", stagingTargetPath))
+	}
+
+	// NodeStageVolume is not called again for a volume that is already staged on the node, so the
+	// staged device of a block volume is confirmed here as well before it is given to a pod
+	if stagingDev.VolumeAccessMode == model.BlockType && stagingDev.Device != nil {
+		confirmed, err := driver.refreshStagedBlockDevice(stagingTargetPath, stagingDev, publishContext)
+		if err != nil {
+			return status.Error(codes.Internal,
+				fmt.Sprintf("Failed to refresh the staged device info for volume %s, err: %s", volumeID, err.Error()))
+		}
+		if !confirmed {
+			return status.Error(codes.FailedPrecondition,
+				fmt.Sprintf("The device of volume %s is not present on the node, the staged device %s is not that device",
+					volumeID, stagingDev.Device.AltFullPathName))
+		}
 	}
 
 	// Check if the volume has already published on the targetPath.

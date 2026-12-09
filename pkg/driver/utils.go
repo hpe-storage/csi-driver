@@ -103,28 +103,29 @@ func writeData(dir string, fileName string, data interface{}) error {
 		return err
 	}
 
-	// Write to a temporary file and rename it over the data file, so that the data file is
-	// never left truncated or partly written
-	tmpFilePath := dataFilePath + tmpDataFileSuffix
-	if err = writeFileSynced(tmpFilePath, jsonData); err == nil {
-		err = os.Rename(tmpFilePath, dataFilePath)
+	// Write to a temporary file of its own and rename it over the data file, so that the data
+	// file is never left truncated or partly written, also when two calls write it at once
+	tmpFile, err := os.CreateTemp(dir, fileName+tmpDataFileSuffix+"*")
+	if err == nil {
+		if err = writeFileSynced(tmpFile, jsonData); err == nil {
+			err = os.Rename(tmpFile.Name(), dataFilePath)
+		}
+		if err != nil {
+			_ = os.Remove(tmpFile.Name())
+		}
 	}
 	if err != nil {
 		log.Errorf("Failed to write to file [%s], %v", dataFilePath, err.Error())
-		_ = os.Remove(tmpFilePath)
 		return err
 	}
 	log.Tracef("Data file [%s] saved successfully", dataFilePath)
 	return nil
 }
 
-// writeFileSynced writes the data to the file and flushes it to the disk
-func writeFileSynced(filePath string, data []byte) error {
-	file, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		return err
-	}
-	if _, err = file.Write(data); err == nil {
+// writeFileSynced writes the data to the file, flushes it to the disk and closes the file
+func writeFileSynced(file *os.File, data []byte) error {
+	_, err := file.Write(data)
+	if err == nil {
 		err = file.Sync()
 	}
 	if closeErr := file.Close(); err == nil {
@@ -137,8 +138,12 @@ func removeDataFile(dirPath string, fileName string) error {
 	log.Tracef(">>>>> removeDataFile, dir: %s, fileName: %s", dirPath, fileName)
 	defer log.Trace("<<<<< removeDataFile")
 	filePath := path.Join(dirPath, fileName)
-	// An interrupted write can leave the temporary file behind
-	_ = os.Remove(filePath + tmpDataFileSuffix)
+	// An interrupted write can leave its temporary file behind
+	if tmpFilePaths, err := filepath.Glob(filePath + tmpDataFileSuffix + "*"); err == nil {
+		for _, tmpFilePath := range tmpFilePaths {
+			_ = os.Remove(tmpFilePath)
+		}
+	}
 	return util.FileDelete(filePath)
 }
 

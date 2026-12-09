@@ -3,11 +3,13 @@ package driver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/ioutil"
 	"strings"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -16,6 +18,8 @@ import (
 	"github.com/hpe-storage/common-host-libs/storageprovider"
 	"github.com/hpe-storage/csi-driver/pkg/flavor/vanilla"
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const defaultVolumeID = "testVolID"
@@ -374,10 +378,52 @@ func (driver *liveDeviceDriver) GetDevice(*model.Volume) (*model.Device, error) 
 	return driver.device, driver.err
 }
 
+// useKernelMultipathMap makes the kernel report a multipath map with the given UUID for a device
+// path that is a regular file, as a regular file has the device number 0:0
+func useKernelMultipathMap(t *testing.T, uuid string) {
+	kernelDevicePath := filepath.Join(t.TempDir(), "0:0")
+	for file, content := range map[string]string{"dm/uuid": uuid + "\n", "slaves/sdx": ""} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(kernelDevicePath, file)), 0750); err != nil {
+			t.Fatalf("Failed to set up the kernel device info: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(kernelDevicePath, file), []byte(content), 0600); err != nil {
+			t.Fatalf("Failed to set up the kernel device info: %v", err)
+		}
+	}
+	realSysDevBlockDir := sysDevBlockDir
+	sysDevBlockDir = filepath.Dir(kernelDevicePath)
+	t.Cleanup(func() { sysDevBlockDir = realSysDevBlockDir })
+}
+
+// stageBlockDevice saves the device info of a block volume that is staged on the given device path
+func stageBlockDevice(t *testing.T, stagingPath string, devicePath string, serialNumber string) {
+	stagingDev := &StagingDevice{
+		VolumeID:         defaultVolumeID,
+		VolumeAccessMode: model.BlockType,
+		Device: &model.Device{
+			SerialNumber:    serialNumber,
+			Pathname:        "dm-2",
+			Major:           "252",
+			Minor:           "2",
+			AltFullPathName: devicePath,
+			MpathName:       "mpatha",
+			Slaves:          []string{"sdc"},
+			TargetScope:     "volume",
+		},
+	}
+	if err := os.WriteFile(devicePath, nil, 0600); err != nil {
+		t.Fatalf("Failed to set up the device path: %v", err)
+	}
+	if err := writeData(stagingPath, deviceInfoFileName, stagingDev); err != nil {
+		t.Fatalf("Failed to set up the staged device info: %v", err)
+	}
+}
+
 func TestIsVolumeStagedRefreshesBlockDeviceInfo(t *testing.T) {
 	testCases := []struct {
 		name          string
 		kernelUUID    string
+		noSerial      bool
 		lookupErr     error
 		staged        bool
 		lookups       int
@@ -385,7 +431,6 @@ func TestIsVolumeStagedRefreshesBlockDeviceInfo(t *testing.T) {
 		expectedMinor string
 		expectedSlave string
 	}{
-		// The staged device path is a regular file here, which has the device number 0:0
 		{name: "the kernel identifies the staged device as the volume", kernelUUID: "mpath-3serial",
 			staged: true, lookups: 0, expectedPath: "dm-0", expectedMinor: "0", expectedSlave: "sdx"},
 		{name: "the staged device is another volume and the volume is found by serial number", kernelUUID: "mpath-3other",
@@ -394,46 +439,20 @@ func TestIsVolumeStagedRefreshesBlockDeviceInfo(t *testing.T) {
 			staged: false, lookups: 1, expectedPath: "dm-2", expectedMinor: "2", expectedSlave: "sdc"},
 		{name: "the staged device is a partition of the volume and the volume is found by serial number", kernelUUID: "part1-mpath-3serial",
 			staged: true, lookups: 1, expectedPath: "dm-1", expectedMinor: "1", expectedSlave: "sde"},
+		{name: "no serial number is known", kernelUUID: "mpath-3other", noSerial: true,
+			staged: true, lookups: 0, expectedPath: "dm-2", expectedMinor: "2", expectedSlave: "sdc"},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			stagingPath := t.TempDir()
-			// The staged device path has to exist for the volume to count as staged
 			devicePath := filepath.Join(stagingPath, "mpatha")
-			if err := os.WriteFile(devicePath, nil, 0600); err != nil {
-				t.Fatalf("Failed to set up the device path: %v", err)
+			serialNumber, publishContext := "serial", map[string]string{serialNumberKey: "serial"}
+			if tc.noSerial {
+				serialNumber, publishContext = "", nil
 			}
-			kernelDevicePath := filepath.Join(t.TempDir(), "0:0")
-			for file, content := range map[string]string{"dm/uuid": tc.kernelUUID + "\n", "slaves/sdx": ""} {
-				if err := os.MkdirAll(filepath.Dir(filepath.Join(kernelDevicePath, file)), 0750); err != nil {
-					t.Fatalf("Failed to set up the kernel device info: %v", err)
-				}
-				if err := os.WriteFile(filepath.Join(kernelDevicePath, file), []byte(content), 0600); err != nil {
-					t.Fatalf("Failed to set up the kernel device info: %v", err)
-				}
-			}
-			realSysDevBlockDir := sysDevBlockDir
-			sysDevBlockDir = filepath.Dir(kernelDevicePath)
-			t.Cleanup(func() { sysDevBlockDir = realSysDevBlockDir })
-
-			stagingDev := &StagingDevice{
-				VolumeID:         defaultVolumeID,
-				VolumeAccessMode: model.BlockType,
-				Device: &model.Device{
-					SerialNumber:    "serial",
-					Pathname:        "dm-2",
-					Major:           "252",
-					Minor:           "2",
-					AltFullPathName: devicePath,
-					MpathName:       "mpatha",
-					Slaves:          []string{"sdc"},
-					TargetScope:     "volume",
-				},
-			}
-			if err := writeData(stagingPath, deviceInfoFileName, stagingDev); err != nil {
-				t.Fatalf("Failed to set up the staged device info: %v", err)
-			}
+			stageBlockDevice(t, stagingPath, devicePath, serialNumber)
+			useKernelMultipathMap(t, tc.kernelUUID)
 			chapiDriver := &liveDeviceDriver{
 				device: &model.Device{
 					SerialNumber:    "serial",
@@ -449,7 +468,7 @@ func TestIsVolumeStagedRefreshesBlockDeviceInfo(t *testing.T) {
 			driver := &Driver{chapiDriver: chapiDriver}
 
 			staged, err := driver.isVolumeStaged(defaultVolumeID, stagingPath, "", model.BlockType, blockVolumeCapability,
-				nil, map[string]string{serialNumberKey: "serial"}, nil)
+				nil, publishContext, nil)
 			if err != nil {
 				t.Fatalf("Got unexpected err: %v", err)
 			}
@@ -476,9 +495,30 @@ func TestIsVolumeStagedRefreshesBlockDeviceInfo(t *testing.T) {
 	}
 }
 
+func TestNodePublishVolumeRejectsBlockDeviceOfAnotherVolume(t *testing.T) {
+	tempDir := t.TempDir()
+	stagingPath := filepath.Join(tempDir, "staging")
+	if err := os.Mkdir(stagingPath, 0750); err != nil {
+		t.Fatalf("Failed to set up the staging path: %v", err)
+	}
+	stageBlockDevice(t, stagingPath, filepath.Join(stagingPath, "mpatha"), "serial")
+	useKernelMultipathMap(t, "mpath-3other")
+	driver := &Driver{chapiDriver: &liveDeviceDriver{err: errors.New("lookup failed")}}
+
+	targetPath := filepath.Join(tempDir, "target")
+	err := driver.nodePublishVolume(defaultVolumeID, stagingPath, targetPath, blockVolumeCapability, nil, false,
+		map[string]string{serialNumberKey: "serial"}, nil)
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("Expected a FailedPrecondition error but got: %v", err)
+	}
+	if _, err := os.Lstat(targetPath); !os.IsNotExist(err) {
+		t.Fatalf("Expected no target path to be created, err: %v", err)
+	}
+}
+
 func TestRemoveDataFileRemovesInterruptedWrite(t *testing.T) {
 	dir := t.TempDir()
-	for _, name := range []string{deviceInfoFileName, deviceInfoFileName + tmpDataFileSuffix} {
+	for _, name := range []string{deviceInfoFileName, deviceInfoFileName + tmpDataFileSuffix + "123"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0600); err != nil {
 			t.Fatalf("Failed to set up %s: %v", name, err)
 		}
@@ -494,5 +534,53 @@ func TestRemoveDataFileRemovesInterruptedWrite(t *testing.T) {
 	}
 	if len(left) != 0 {
 		t.Fatalf("Expected the directory to be empty but found %d file(s), first: %s", len(left), left[0].Name())
+	}
+}
+
+func TestWriteDataKeepsFileCompleteWithConcurrentWriters(t *testing.T) {
+	dir := t.TempDir()
+	data := map[string]string{"value": strings.Repeat("x", 4096)}
+	if err := writeData(dir, deviceInfoFileName, data); err != nil {
+		t.Fatalf("Failed to set up the data file: %v", err)
+	}
+
+	var writers sync.WaitGroup
+	for writer := 0; writer < 4; writer++ {
+		writers.Add(1)
+		go func() {
+			defer writers.Done()
+			for write := 0; write < 50; write++ {
+				if err := writeData(dir, deviceInfoFileName, data); err != nil {
+					t.Errorf("Got unexpected err: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	written := make(chan struct{})
+	go func() {
+		writers.Wait()
+		close(written)
+	}()
+
+	for reading := true; reading; {
+		select {
+		case <-written:
+			reading = false
+		default:
+		}
+		content, err := os.ReadFile(filepath.Join(dir, deviceInfoFileName))
+		var read map[string]string
+		if err != nil || json.Unmarshal(content, &read) != nil || read["value"] != data["value"] {
+			t.Fatalf("Read an incomplete data file of %d bytes, err: %v", len(content), err)
+		}
+	}
+
+	left, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("Failed to read the directory: %v", err)
+	}
+	if len(left) != 1 {
+		t.Fatalf("Expected only the data file to be left but found %d files", len(left))
 	}
 }
