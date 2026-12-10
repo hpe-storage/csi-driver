@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -389,6 +390,14 @@ func (driver *Driver) isVolumeStaged(
 			log.Infof("Device path %s does not exist on the node", stagingDev.Device.AltFullPathName)
 			return false, nil // Not staged yet as targetPath does not exists
 		}
+		confirmed, err := driver.refreshStagedBlockDevice(stagingTargetPath, stagingDev, publishContext)
+		if err != nil {
+			return false, status.Error(codes.Internal,
+				fmt.Sprintf("Failed to refresh the staged device info for volume %s, err: %s", volumeID, err.Error()))
+		}
+		if !confirmed {
+			return false, nil // Not staged as the staged device is not the device of this volume
+		}
 	}
 
 	// Validate the requested mount details with the staged device details
@@ -411,6 +420,196 @@ func (driver *Driver) isVolumeStaged(
 	}
 
 	return true, nil
+}
+
+// refreshStagedBlockDevice confirms that the staged device of an already staged block volume is
+// still the device of the volume, and brings the staged device info up to date. Device names and
+// numbers are reassigned when the node reboots, and the names of NVMe devices also when their
+// controllers connect again, so the values saved at stage time cannot be trusted afterwards.
+// The kernel is asked first. The device is looked up by serial number only when the kernel does
+// not identify the staged path as the volume, as that lookup queries multipathd under a lock
+// that is shared with the teardown of devices.
+// It returns false when the device of the volume is not present on the node, and an error when
+// the staged device cannot be confirmed for any other reason.
+func (driver *Driver) refreshStagedBlockDevice(
+	stagingTargetPath string,
+	stagingDev *StagingDevice,
+	publishContext map[string]string) (bool, error) {
+
+	staged := stagingDev.Device
+	serialNumber := publishContext[serialNumberKey]
+	if serialNumber == "" {
+		serialNumber = staged.SerialNumber
+	}
+	if serialNumber == "" {
+		// The serial number is the only identity of the volume on the node. A lookup without it
+		// would return the device of any volume.
+		return false, fmt.Errorf("no serial number is known for volume %s, the staged device %s cannot be confirmed",
+			stagingDev.VolumeID, staged.AltFullPathName)
+	}
+
+	// Every value that can be refreshed is described, so that the log shows what changed
+	describe := func() string {
+		return fmt.Sprintf("path %s, %s, %s:%s, slaves %v",
+			staged.Pathname, staged.AltFullPathName, staged.Major, staged.Minor, staged.Slaves)
+	}
+	before := describe()
+	changed := false
+	refresh := func(stagedValue *string, liveValue string) {
+		if liveValue != "" && liveValue != *stagedValue {
+			*stagedValue = liveValue
+			changed = true
+		}
+	}
+	refreshSlaves := func(liveSlaves []string) {
+		if len(liveSlaves) > 0 && !sameElements(staged.Slaves, liveSlaves) {
+			staged.Slaves = liveSlaves
+			changed = true
+		}
+	}
+
+	if kernelDev := kernelDeviceWithSerial(staged.AltFullPathName, serialNumber, staged.SerialNumber); kernelDev != nil {
+		// The staged path is still the volume. Only the info of a multipath map holds values
+		// that the kernel assigns: its device number and its paths.
+		if kernelDev.isMultipathMap {
+			major, minor := unix.Major(kernelDev.number), unix.Minor(kernelDev.number)
+			refresh(&staged.Pathname, fmt.Sprintf("dm-%d", minor))
+			refresh(&staged.Major, strconv.FormatUint(uint64(major), 10))
+			refresh(&staged.Minor, strconv.FormatUint(uint64(minor), 10))
+			refreshSlaves(kernelDev.slaves)
+		}
+	} else {
+		// The staged path may now belong to another volume
+		live, err := driver.chapiDriver.GetDevice(&model.Volume{
+			SerialNumber:   serialNumber,
+			AccessProtocol: publishContext[accessProtocolKey],
+		})
+		if err != nil || live == nil {
+			// The lookup reports a device that is not present as an error as well. Staging again
+			// a device that is present would remove it first, also when it is in use.
+			if err != nil && kernelHasDeviceWithSerial(serialNumber) {
+				return false, fmt.Errorf("the device with the serial number %s of volume %s is present on the node but its lookup failed, err: %v",
+					serialNumber, stagingDev.VolumeID, err)
+			}
+			log.Warnf("The staged device %s does not carry the serial number %s of the volume and no device with it was found, err: %v",
+				staged.AltFullPathName, serialNumber, err)
+			return false, nil
+		}
+		// Only fields that the lookup filled in are refreshed, as not every protocol reports all of them
+		refresh(&staged.Pathname, live.Pathname)
+		refresh(&staged.AltFullPathName, live.AltFullPathName)
+		refresh(&staged.MpathName, live.MpathName)
+		refresh(&staged.Major, live.Major)
+		refresh(&staged.Minor, live.Minor)
+		refreshSlaves(live.Slaves)
+	}
+	if !changed {
+		return true, nil
+	}
+
+	log.Infof("Staged device info for volume %s was stale (%s), refreshed it from the live device (%s)",
+		stagingDev.VolumeID, before, describe())
+	// Nothing keeps a NodeUnstageVolume call that the caller has given up on from removing the
+	// staged device info just before this write, which would then save it again (CON-4959). The
+	// saved info is not trusted as it is: it is confirmed as above each time it is used.
+	return true, writeData(stagingTargetPath, deviceInfoFileName, stagingDev)
+}
+
+// sysDevBlockDir is where the kernel exposes the block devices by their device number
+var sysDevBlockDir = "/sys/dev/block"
+
+// kernelDevice is what the kernel reports about a block device
+type kernelDevice struct {
+	number         uint64   // device number
+	isMultipathMap bool     // a multipath map, else an NVMe namespace
+	slaves         []string // devices that the device is built on
+}
+
+// kernelDeviceWithSerial returns what the kernel reports about the device at the given path, if
+// the kernel identifies that device with one of the given volume serial numbers.
+// It returns nil for any other device.
+func kernelDeviceWithSerial(devicePath string, serialNumbers ...string) *kernelDevice {
+	devNum, err := deviceNumber(devicePath)
+	if err != nil {
+		return nil
+	}
+	device := readKernelDevice(fmt.Sprintf("%d:%d", unix.Major(devNum), unix.Minor(devNum)), serialNumbers...)
+	if device != nil {
+		device.number = devNum
+	}
+	return device
+}
+
+// kernelHasDeviceWithSerial returns true if a device that the kernel identifies with the given
+// volume serial number is present on the node. A multipath map without paths does not count, as
+// its paths only come back when the volume is staged again.
+func kernelHasDeviceWithSerial(serialNumber string) bool {
+	entries, err := os.ReadDir(sysDevBlockDir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		device := readKernelDevice(entry.Name(), serialNumber)
+		if device != nil && (!device.isMultipathMap || len(device.slaves) > 0) {
+			return true
+		}
+	}
+	return false
+}
+
+// readKernelDevice returns what the kernel reports about the block device with the given name
+// in sysDevBlockDir, if the kernel identifies it with one of the given volume serial numbers.
+// The whole serial number is compared, as the lookup of a device by serial number does: the UUID
+// of a multipath map is "mpath-", one character for the type of the identifier and the serial
+// number. The NGUID of an NVMe namespace is the serial number, and its WWID is "eui." and the
+// serial number. It returns nil for any other device.
+func readKernelDevice(name string, serialNumbers ...string) *kernelDevice {
+	sysDevicePath := filepath.Join(sysDevBlockDir, name)
+	for _, identityFile := range []string{"dm/uuid", "nguid", "wwid"} {
+		content, err := os.ReadFile(filepath.Join(sysDevicePath, identityFile))
+		if err != nil {
+			continue
+		}
+		identity := strings.TrimSpace(string(content))
+		switch identityFile {
+		case "dm/uuid":
+			// Any other UUID is that of a partition or an encryption mapping on top of a multipath map
+			typedIdentity, isMultipathMap := strings.CutPrefix(identity, "mpath-")
+			if !isMultipathMap || typedIdentity == "" {
+				continue
+			}
+			identity = typedIdentity[1:]
+		case "nguid":
+			identity = strings.ReplaceAll(identity, "-", "")
+		case "wwid":
+			nguid, isNguid := strings.CutPrefix(identity, "eui.")
+			if !isNguid {
+				continue
+			}
+			identity = nguid
+		}
+		for _, serialNumber := range serialNumbers {
+			if serialNumber == "" || !strings.EqualFold(identity, serialNumber) {
+				continue
+			}
+			device := &kernelDevice{isMultipathMap: identityFile == "dm/uuid"}
+			if slaves, err := os.ReadDir(filepath.Join(sysDevicePath, "slaves")); err == nil {
+				for _, slave := range slaves {
+					device.slaves = append(device.slaves, slave.Name())
+				}
+			}
+			return device
+		}
+	}
+	return nil
+}
+
+// sameElements returns true if both lists hold the same strings, in any order
+func sameElements(a []string, b []string) bool {
+	x, y := slices.Clone(a), slices.Clone(b)
+	slices.Sort(x)
+	slices.Sort(y)
+	return slices.Equal(x, y)
 }
 
 // stageVolume performs all the necessary tasks to stage the volume on the node to the staging path
@@ -985,6 +1184,21 @@ func (driver *Driver) nodePublishVolume(
 			fmt.Sprintf("Staging device is not configured at the staging path %s", stagingTargetPath))
 	}
 
+	// NodeStageVolume is not called again for a volume that is already staged on the node, so the
+	// staged device of a block volume is confirmed here as well before it is given to a pod
+	if stagingDev.VolumeAccessMode == model.BlockType && stagingDev.Device != nil {
+		confirmed, err := driver.refreshStagedBlockDevice(stagingTargetPath, stagingDev, publishContext)
+		if err != nil {
+			return status.Error(codes.Internal,
+				fmt.Sprintf("Failed to refresh the staged device info for volume %s, err: %s", volumeID, err.Error()))
+		}
+		if !confirmed {
+			return status.Error(codes.FailedPrecondition,
+				fmt.Sprintf("The device of volume %s is not present on the node, the staged device %s is not that device",
+					volumeID, stagingDev.Device.AltFullPathName))
+		}
+	}
+
 	// Check if the volume has already published on the targetPath.
 	// If published, then return success, else perform bind-mount operation.
 	published, err := driver.isVolumePublished(
@@ -1017,23 +1231,6 @@ func (driver *Driver) nodePublishVolume(
 		log.Tracef("Publishing the volume for raw block access (create block device), devicePath: %s, targetPath: %v",
 			stagingDev.Device.AltFullPathName, targetPath)
 
-		// Check if target path block device to the mpath device already exists
-		exists, blockDevice, _ := util.IsFileBlockDevice(targetPath)
-		if blockDevice {
-			errMsg := fmt.Sprintf("Target path %s already published as block device to the mpath device %s", targetPath, stagingDev.Device.AltFullPathName)
-			log.Error("Error: ", errMsg)
-			return status.Error(codes.Internal, errMsg)
-		}
-		if exists {
-			// Remove the target path before creating the symlink
-			log.Tracef("Removing the target block device %s before creating block device to the mpath device", targetPath)
-			if err := util.FileDelete(targetPath); err != nil {
-				return status.Error(codes.Internal,
-					fmt.Sprintf("Error removing the target block device %s before creating block device to the mpath device, err: %s",
-						targetPath, err.Error()))
-			}
-		}
-
 		// Note: Bind-mount is not allowed for raw block device as there is no filesystem on it.
 		// Retrieve major/minor from the actual device node (works for NVMe, iSCSI, FC)
 		var devStat unix.Stat_t
@@ -1042,6 +1239,33 @@ func (driver *Driver) nodePublishVolume(
 				targetPath, stagingDev.Device.AltFullPathName, err.Error())
 			log.Error("Error: ", errMsg)
 			return status.Error(codes.Internal, errMsg)
+		}
+
+		// Check if target path block device to the mpath device already exists
+		exists, blockDevice, _ := util.IsFileBlockDevice(targetPath)
+		if blockDevice {
+			targetDevNum, err := deviceNumber(targetPath)
+			if err == nil && targetDevNum == uint64(devStat.Rdev) {
+				errMsg := fmt.Sprintf("Target path %s already published as block device to the mpath device %s", targetPath, stagingDev.Device.AltFullPathName)
+				log.Error("Error: ", errMsg)
+				return status.Error(codes.Internal, errMsg)
+			}
+			// The target was created before the device numbers were reassigned (for example by a
+			// node reboot) and may now resolve to another volume. It must never be reused.
+			log.Warnf("Replacing the stale block device at target path %s as it does not resolve to the staged device %s",
+				targetPath, stagingDev.Device.AltFullPathName)
+			if err := os.Remove(targetPath); err != nil {
+				return status.Error(codes.Internal,
+					fmt.Sprintf("Error removing the stale target block device %s, err: %s", targetPath, err.Error()))
+			}
+		} else if exists {
+			// Remove the target path before creating the symlink
+			log.Tracef("Removing the target block device %s before creating block device to the mpath device", targetPath)
+			if err := util.FileDelete(targetPath); err != nil {
+				return status.Error(codes.Internal,
+					fmt.Sprintf("Error removing the target block device %s before creating block device to the mpath device, err: %s",
+						targetPath, err.Error()))
+			}
 		}
 
 		rawDeviceMajor := int(unix.Major(uint64(devStat.Rdev)))
@@ -1423,6 +1647,15 @@ func (driver *Driver) createPublishEphemeralVolume(
 	return nil
 }
 
+// deviceNumber returns the device number of the device node at the given path. Symlinks are followed.
+func deviceNumber(devicePath string) (uint64, error) {
+	var devStat unix.Stat_t
+	if err := unix.Stat(devicePath, &devStat); err != nil {
+		return 0, err
+	}
+	return uint64(devStat.Rdev), nil
+}
+
 // isVolumePublished returns true if the volume is already published, else returns false
 func (driver *Driver) isVolumePublished(
 	volumeID string,
@@ -1460,6 +1693,25 @@ func (driver *Driver) isVolumePublished(
 		if !blockDevice {
 			log.Tracef("Target path %s is not a block device to the mpath device %s", targetPath, stagingDev.Device.AltFullPathName)
 			return false, nil // Not published yet as symlink does not exists
+		}
+
+		// A device node keeps the major:minor it was created with, and those are reassigned when
+		// the node reboots. Treat the target as published only if it still resolves to the staged device.
+		targetDevNum, err := deviceNumber(targetPath)
+		if err != nil {
+			log.Warnf("Target path %s does not resolve to a device, err: %v", targetPath, err.Error())
+			return false, nil // Not published as the target is stale
+		}
+		stagedDevNum, err := deviceNumber(stagingDev.Device.AltFullPathName)
+		if err != nil {
+			log.Warnf("Staged device %s is not present on the node, err: %v", stagingDev.Device.AltFullPathName, err.Error())
+			return false, nil // Cannot be published as the staged device is missing
+		}
+		if targetDevNum != stagedDevNum {
+			log.Warnf("Target path %s resolves to device %d:%d but the staged device %s is %d:%d",
+				targetPath, unix.Major(targetDevNum), unix.Minor(targetDevNum),
+				stagingDev.Device.AltFullPathName, unix.Major(stagedDevNum), unix.Minor(stagedDevNum))
+			return false, nil // Not published as the target is stale
 		}
 
 		log.Tracef("Target path %s exists on the node", targetPath)

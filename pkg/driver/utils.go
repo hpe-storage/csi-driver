@@ -103,8 +103,17 @@ func writeData(dir string, fileName string, data interface{}) error {
 		return err
 	}
 
-	// Write to file
-	err = ioutil.WriteFile(dataFilePath, jsonData, 0600)
+	// Write to a temporary file of its own and rename it over the data file, so that the data
+	// file is never left truncated or partly written, also when two calls write it at once
+	tmpFile, err := os.CreateTemp(dir, fileName+tmpDataFileSuffix+"*")
+	if err == nil {
+		if err = writeFileSynced(tmpFile, jsonData); err == nil {
+			err = os.Rename(tmpFile.Name(), dataFilePath)
+		}
+		if err != nil {
+			_ = os.Remove(tmpFile.Name())
+		}
+	}
 	if err != nil {
 		log.Errorf("Failed to write to file [%s], %v", dataFilePath, err.Error())
 		return err
@@ -113,10 +122,30 @@ func writeData(dir string, fileName string, data interface{}) error {
 	return nil
 }
 
+// writeFileSynced writes the data to the file, flushes it to the disk and closes the file
+func writeFileSynced(file *os.File, data []byte) error {
+	_, err := file.Write(data)
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
 func removeDataFile(dirPath string, fileName string) error {
 	log.Tracef(">>>>> removeDataFile, dir: %s, fileName: %s", dirPath, fileName)
 	defer log.Trace("<<<<< removeDataFile")
 	filePath := path.Join(dirPath, fileName)
+	// An interrupted write can leave its temporary file behind
+	if entries, err := os.ReadDir(dirPath); err == nil {
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), fileName+tmpDataFileSuffix) {
+				_ = os.Remove(filepath.Join(dirPath, entry.Name()))
+			}
+		}
+	}
 	return util.FileDelete(filePath)
 }
 
